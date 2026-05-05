@@ -1,0 +1,173 @@
+name: "PR Review AI — Deep LLM-Powered Pull Request Analysis"
+description: "AI PR reviewer that understands context, detects breaking changes, suggests tests, and posts GitHub Reviews."
+author: "Naveen Kumar Baskaran"
+
+branding:
+  icon: "eye"
+  color: "purple"
+
+inputs:
+  api_key:
+    description: "API key for the LLM provider (OpenAI, Anthropic, etc.)"
+    required: true
+  model:
+    description: "LLM model to use"
+    required: false
+    default: "gpt-4o-mini"
+  review_depth:
+    description: "Review depth: quick (speed), standard (balanced), deep (thorough)"
+    required: false
+    default: "standard"
+  post_review:
+    description: "Post as a GitHub Pull Request Review (with inline comments)"
+    required: false
+    default: "true"
+  post_summary:
+    description: "Post a summary comment on the PR"
+    required: false
+    default: "true"
+  approve_on_clean:
+    description: "Auto-approve PR if no critical/high findings"
+    required: false
+    default: "false"
+  fail_on:
+    description: "Fail check if findings at or above this severity (critical, high, medium, low, none)"
+    required: false
+    default: "none"
+  extra_context:
+    description: "Additional context for the reviewer (e.g., project conventions, focus areas)"
+    required: false
+    default: ""
+  exclude_patterns:
+    description: "Glob patterns to exclude from review (comma-separated, e.g., '*.lock,*.min.js')"
+    required: false
+    default: "*.lock,*.min.js,*.min.css,package-lock.json,yarn.lock,pnpm-lock.yaml"
+  max_files:
+    description: "Maximum number of files to review (0 = no limit)"
+    required: false
+    default: "30"
+  language:
+    description: "Response language (e.g., en, ja, zh, de, fr)"
+    required: false
+    default: "en"
+  github_token:
+    description: "GitHub token for posting reviews"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  findings_count:
+    description: "Total findings"
+    value: ${{ steps.analyze.outputs.findings_count }}
+  critical_count:
+    description: "Critical findings"
+    value: ${{ steps.analyze.outputs.critical_count }}
+  high_count:
+    description: "High findings"
+    value: ${{ steps.analyze.outputs.high_count }}
+  score:
+    description: "Code quality score (0-100)"
+    value: ${{ steps.analyze.outputs.score }}
+  breaking_changes:
+    description: "Number of breaking changes detected"
+    value: ${{ steps.analyze.outputs.breaking_changes }}
+  review_json:
+    description: "Full review results as JSON"
+    value: ${{ steps.analyze.outputs.review_json }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install dependencies
+      shell: bash
+      run: pip install --quiet litellm pydantic pyyaml
+
+    - name: Fetch PR data
+      shell: bash
+      id: pr_data
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: |
+        PR_NUMBER="${{ github.event.pull_request.number }}"
+        REPO="${{ github.repository }}"
+
+        # Get PR details
+        gh api "repos/$REPO/pulls/$PR_NUMBER" > /tmp/pr.json
+
+        # Get changed files with patches
+        gh api "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" > /tmp/pr_files.json
+
+        # Get PR comments for context
+        gh api "repos/$REPO/pulls/$PR_NUMBER/comments?per_page=50" > /tmp/pr_comments.json 2>/dev/null || echo "[]" > /tmp/pr_comments.json
+
+        # Get commit messages
+        gh api "repos/$REPO/pulls/$PR_NUMBER/commits?per_page=50" > /tmp/pr_commits.json
+
+        echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+        echo "repo=$REPO" >> $GITHUB_OUTPUT
+
+    - name: Analyze PR
+      shell: bash
+      id: analyze
+      env:
+        LLM_API_KEY: ${{ inputs.api_key }}
+        LLM_MODEL: ${{ inputs.model }}
+        REVIEW_DEPTH: ${{ inputs.review_depth }}
+        EXTRA_CONTEXT: ${{ inputs.extra_context }}
+        EXCLUDE_PATTERNS: ${{ inputs.exclude_patterns }}
+        MAX_FILES: ${{ inputs.max_files }}
+        LANGUAGE: ${{ inputs.language }}
+      run: |
+        python3 "${{ github.action_path }}/review.py" \
+          --pr-json /tmp/pr.json \
+          --files-json /tmp/pr_files.json \
+          --commits-json /tmp/pr_commits.json \
+          --output /tmp/review_result.json
+
+    - name: Post PR Review
+      shell: bash
+      if: inputs.post_review == 'true' && github.event_name == 'pull_request'
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        APPROVE_ON_CLEAN: ${{ inputs.approve_on_clean }}
+      run: |
+        python3 "${{ github.action_path }}/post_review.py" \
+          --result /tmp/review_result.json \
+          --repo "${{ github.repository }}" \
+          --pr "${{ github.event.pull_request.number }}" \
+          --commit "${{ github.event.pull_request.head.sha }}"
+
+    - name: Post Summary Comment
+      shell: bash
+      if: inputs.post_summary == 'true' && github.event_name == 'pull_request'
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: |
+        python3 "${{ github.action_path }}/post_summary.py" \
+          --result /tmp/review_result.json \
+          --repo "${{ github.repository }}" \
+          --pr "${{ github.event.pull_request.number }}"
+
+    - name: Write Job Summary
+      shell: bash
+      run: python3 "${{ github.action_path }}/job_summary.py" --result /tmp/review_result.json
+
+    - name: Check fail threshold
+      shell: bash
+      if: inputs.fail_on != 'none'
+      run: |
+        python3 -c "
+        import json, sys
+        levels = {'critical': 5, 'high': 4, 'medium': 3, 'low': 2, 'info': 1}
+        threshold = levels.get('${{ inputs.fail_on }}', 0)
+        data = json.load(open('/tmp/review_result.json'))
+        blockers = [f for f in data.get('findings', []) if levels.get(f.get('severity', 'info'), 0) >= threshold]
+        if blockers:
+            print(f'::error::PR Review AI: {len(blockers)} finding(s) at or above \"${{ inputs.fail_on }}\" severity')
+            sys.exit(1)
+        "
